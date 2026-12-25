@@ -1,0 +1,106 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile and Preferences",
+      "description": "Per-user workspace preferences synced in Firestore (no email/PII duplicated from Firebase Auth).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "displayName": { "type": "string", "description": "User display name (0..100 chars)." },
+        "language": { "type": "string", "enum": ["en", "bn"], "description": "Preferred UI and AI response language." },
+        "themeMode": { "type": "string", "enum": ["cyber_dark", "midnight_blue", "violet_pulse"], "description": "Studio accent theme." },
+        "selectedModel": { "type": "string", "description": "Preferred Claude model ID returned by backend." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "language", "themeMode", "selectedModel", "createdAt", "updatedAt"]
+    },
+    "CodeProject": {
+      "title": "Coding Project",
+      "description": "Metadata for a user-owned multi-file coding project.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Project title (1..80 chars)." },
+        "description": { "type": "string", "description": "Project summary (0..500 chars)." },
+        "templateType": { "type": "string", "enum": ["BLANK", "LANDING", "PORTFOLIO", "DASHBOARD", "GAME", "CALCULATOR", "TODO", "CHAT_UI"] },
+        "entryFile": { "type": "string", "description": "Main HTML/entry file path (1..120 chars)." },
+        "fileCount": { "type": "integer", "description": "Number of files in project (0..200)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "name", "description", "templateType", "entryFile", "fileCount", "createdAt", "updatedAt"]
+    },
+    "ProjectFile": {
+      "title": "Project Source File",
+      "description": "Individual source code file belonging to a user project.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "projectId": { "type": "string", "description": "Parent project document ID." },
+        "path": { "type": "string", "description": "Relative file path inside project (1..200 chars)." },
+        "language": { "type": "string", "description": "Syntax highlighting language key (1..32 chars)." },
+        "content": { "type": "string", "description": "UTF-8 source file content (0..300000 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "projectId", "path", "language", "content", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "AI Chat Conversation",
+      "description": "Multi-turn Claude conversation session metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Conversation title (1..120 chars)." },
+        "model": { "type": "string", "description": "Claude model ID used in session (0..100 chars)." },
+        "projectId": { "type": "string", "description": "Optional linked project ID (0..128 chars)." },
+        "language": { "type": "string", "enum": ["en", "bn"] },
+        "messageCount": { "type": "integer", "description": "Total messages in session (0..2000)." },
+        "lastMessagePreview": { "type": "string", "description": "Short preview text (0..200 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "title", "model", "projectId", "language", "messageCount", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "AI Chat Message",
+      "description": "Single message turn inside a conversation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "conversationId": { "type": "string", "description": "Parent conversation document ID." },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "description": "Message body (1..100000 chars)." },
+        "actionType": { "type": "string", "description": "Action label such as chat, explain, generate, fix, refactor, debug, builder." },
+        "model": { "type": "string", "description": "Model ID that generated the message (0..100 chars)." },
+        "inputTokens": { "type": "integer", "description": "Reported input tokens if available." },
+        "outputTokens": { "type": "integer", "description": "Reported output tokens if available." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "conversationId", "role", "content", "actionType", "model", "inputTokens", "outputTokens", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "User workspace preferences and display metadata."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "CodeProject" },
+      "description": "User-owned coding projects."
+    },
+    "/users/{userId}/projects/{projectId}/files/{fileId}": {
+      "schema": { "$ref": "ProjectFile" },
+      "description": "Source files belonging to a coding project."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "Conversation" },
+      "description": "User-owned AI chat sessions."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "ChatMessage" },
+      "description": "Turns inside an AI chat session."
+    }
+  }
+}

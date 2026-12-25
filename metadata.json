@@ -1,0 +1,6 @@
+{
+  "name": "MYRAA Code",
+  "description": "AI-powered coding workspace with Claude via secure backend, multi-file code editor, AI debugger, live HTML/CSS/JS preview, project management, and ZIP import/export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
