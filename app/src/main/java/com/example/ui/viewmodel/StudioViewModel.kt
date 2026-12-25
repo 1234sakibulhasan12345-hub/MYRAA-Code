@@ -156,6 +156,9 @@ class StudioViewModel(
     private val _sessionExpiredFlag = MutableStateFlow(false)
     val sessionExpiredFlag: StateFlow<Boolean> = _sessionExpiredFlag.asStateFlow()
 
+    private val _sessionExpiredMessage = MutableStateFlow<String?>(null)
+    val sessionExpiredMessage: StateFlow<String?> = _sessionExpiredMessage.asStateFlow()
+
     // AI Project Builder state
     private val _isBuildingProject = MutableStateFlow(false)
     val isBuildingProject: StateFlow<Boolean> = _isBuildingProject.asStateFlow()
@@ -198,6 +201,9 @@ class StudioViewModel(
     // Transient UI events
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
+    private val _navigateToSignIn = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val navigateToSignIn: SharedFlow<String> = _navigateToSignIn.asSharedFlow()
 
     init {
         viewModelScope.launch {
@@ -256,6 +262,7 @@ class StudioViewModel(
 
     fun clearSessionExpiredFlag() {
         _sessionExpiredFlag.value = false
+        _sessionExpiredMessage.value = null
     }
 
     fun refreshBackendStatus() {
@@ -265,30 +272,61 @@ class StudioViewModel(
             _healthError.value = null
             val healthRes = backendClient.checkHealth()
             healthRes.onSuccess { h ->
+                clearSessionExpiredFlag()
                 _healthState.value = h
                 recordDiagnostic("/api/health", "200 ${h.statusText}", h.latencyMs, h.configuredModel.orEmpty())
                 if (_selectedModel.value.isBlank() && !h.configuredModel.isNullOrBlank()) {
                     _selectedModel.value = h.configuredModel
                 }
             }.onFailure { err ->
+                handleAuthFailureIfNeeded(err)
                 val msg = err.localizedMessage ?: "Backend unreachable"
                 _healthError.value = msg
                 _healthState.value = BackendHealth(false, "offline", 0L, rawMessage = msg)
                 recordDiagnostic("/api/health", "error", 0L, msg)
             }
 
-            val modelsRes = backendClient.fetchModels()
-            modelsRes.onSuccess { list ->
-                _availableModels.value = list
-                recordDiagnostic("/api/models", "200 (${list.size})", 0L)
-                if (_selectedModel.value.isBlank()) {
-                    val default = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
-                    if (default != null) _selectedModel.value = default.id
+            if (healthRes.exceptionOrNull() !is BackendException.NotAuthenticated &&
+                healthRes.exceptionOrNull() !is BackendException.TokenRetrievalFailed
+            ) {
+                val modelsRes = backendClient.fetchModels()
+                modelsRes.onSuccess { list ->
+                    clearSessionExpiredFlag()
+                    _availableModels.value = list
+                    recordDiagnostic("/api/models", "200 (${list.size})", 0L)
+                    if (_selectedModel.value.isBlank()) {
+                        val default = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
+                        if (default != null) _selectedModel.value = default.id
+                    }
+                }.onFailure { err ->
+                    handleAuthFailureIfNeeded(err)
+                    recordDiagnostic("/api/models", "error", 0L, err.localizedMessage.orEmpty())
                 }
-            }.onFailure { err ->
-                recordDiagnostic("/api/models", "error", 0L, err.localizedMessage.orEmpty())
             }
             _isCheckingHealth.value = false
+        }
+    }
+
+    private fun handleAuthFailureIfNeeded(err: Throwable) {
+        when {
+            err is BackendException.ProjectMismatch -> {
+                val msg = err.message ?: "Firebase project mismatch between app and backend."
+                _toastEvents.tryEmit(msg)
+            }
+            err is BackendException.NotAuthenticated -> {
+                val msg = err.message ?: "Please sign in with Google before using AI features."
+                _sessionExpiredFlag.value = true
+                _sessionExpiredMessage.value = msg
+                _navigateToSignIn.tryEmit(msg)
+            }
+            err is BackendException.SessionExpired ||
+                err is BackendException.TokenRetrievalFailed ||
+                (err is BackendException && err.errorCode == "FIREBASE_AUTH_REQUIRED") -> {
+                val msg = err.message ?: "Authentication required. Please sign in again."
+                _sessionExpiredFlag.value = true
+                _sessionExpiredMessage.value = msg
+                _toastEvents.tryEmit(msg)
+            }
         }
     }
 
@@ -402,6 +440,7 @@ class StudioViewModel(
                 if (res.model.isNotBlank() && _selectedModel.value.isBlank()) {
                     _selectedModel.value = res.model
                 }
+                clearSessionExpiredFlag()
                 _totalInputTokens.update { it + res.usage.inputTokens }
                 _totalOutputTokens.update { it + res.usage.outputTokens }
                 recordDiagnostic(
@@ -420,9 +459,7 @@ class StudioViewModel(
                     outputTokens = res.usage.outputTokens,
                 )
             }.onFailure { err ->
-                if (err is BackendException.SessionExpired) {
-                    _sessionExpiredFlag.value = true
-                }
+                handleAuthFailureIfNeeded(err)
                 val friendly = err.localizedMessage ?: "Failed to reach Claude backend."
                 _chatError.value = friendly
                 recordDiagnostic("/api/chat", "error", 0L, friendly)
@@ -486,6 +523,7 @@ class StudioViewModel(
                 maxTokens = 6144,
             )
             res.onSuccess { apiRes ->
+                clearSessionExpiredFlag()
                 _totalInputTokens.update { it + apiRes.usage.inputTokens }
                 _totalOutputTokens.update { it + apiRes.usage.outputTokens }
                 recordDiagnostic("/api/chat (builder)", "200 OK", apiRes.latencyMs, apiRes.model)
@@ -503,7 +541,7 @@ class StudioViewModel(
                     _builderProposal.value = proposal
                 }
             }.onFailure { err ->
-                if (err is BackendException.SessionExpired) _sessionExpiredFlag.value = true
+                handleAuthFailureIfNeeded(err)
                 val msg = err.localizedMessage ?: "Builder request failed."
                 _builderError.value = msg
                 recordDiagnostic("/api/chat (builder)", "error", 0L, msg)
@@ -644,6 +682,7 @@ class StudioViewModel(
                 language = lang,
             )
             res.onSuccess { apiRes ->
+                clearSessionExpiredFlag()
                 _totalInputTokens.update { it + apiRes.usage.inputTokens }
                 _totalOutputTokens.update { it + apiRes.usage.outputTokens }
                 recordDiagnostic("/api/chat (debug)", "200 OK", apiRes.latencyMs, apiRes.model)
@@ -660,7 +699,7 @@ class StudioViewModel(
                     outputTokens = apiRes.usage.outputTokens,
                 )
             }.onFailure { err ->
-                if (err is BackendException.SessionExpired) _sessionExpiredFlag.value = true
+                handleAuthFailureIfNeeded(err)
                 _debugError.value = err.localizedMessage ?: "Debugger request failed."
                 recordDiagnostic("/api/chat (debug)", "error", 0L, err.localizedMessage.orEmpty())
             }

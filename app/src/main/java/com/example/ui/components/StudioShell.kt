@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -121,6 +122,7 @@ fun StudioShell(viewModel: StudioViewModel) {
     val totalInputTokens by viewModel.totalInputTokens.collectAsStateWithLifecycle()
     val totalOutputTokens by viewModel.totalOutputTokens.collectAsStateWithLifecycle()
     val sessionExpired by viewModel.sessionExpiredFlag.collectAsStateWithLifecycle()
+    val sessionExpiredMessage by viewModel.sessionExpiredMessage.collectAsStateWithLifecycle()
 
     val projectsState by viewModel.projectsState.collectAsStateWithLifecycle()
     val activeProjectId by viewModel.activeProjectId.collectAsStateWithLifecycle()
@@ -168,6 +170,14 @@ fun StudioShell(viewModel: StudioViewModel) {
 
     val performSignOut: () -> Unit = {
         signOutUser(credentialManager = credentialManager, scope = scope)
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.navigateToSignIn.collect { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            viewModel.clearSessionExpiredFlag()
+            performSignOut()
+        }
     }
 
     val bottomPrimarySections = listOf(
@@ -357,7 +367,8 @@ fun StudioShell(viewModel: StudioViewModel) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "Session expired. Please sign in again.",
+                                        text = sessionExpiredMessage
+                                            ?: "Session expired. Please sign in again.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = StatusError,
                                         modifier = Modifier.weight(1f),

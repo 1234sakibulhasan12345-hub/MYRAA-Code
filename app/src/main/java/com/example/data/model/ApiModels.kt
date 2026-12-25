@@ -33,13 +33,38 @@ data class ChatApiResult(
     val latencyMs: Long = 0L,
 )
 
-sealed class BackendException(message: String, val httpCode: Int? = null) : Exception(message) {
-    class NotAuthenticated : BackendException("Please sign in with Google to contact Claude.")
-    class SessionExpired : BackendException("Your session expired. Please sign in again.", 401)
-    class Forbidden(detail: String) : BackendException(detail.ifBlank { "Access denied by backend." }, 403)
-    class RateLimited(detail: String) : BackendException(detail.ifBlank { "Rate limit reached. Please wait a moment and retry." }, 429)
-    class Timeout : BackendException("The backend took too long to respond (Render may be waking up). Please try again.")
-    class Network(detail: String) : BackendException(detail.ifBlank { "Network error. Check your connection and try again." })
-    class Server(code: Int, detail: String) : BackendException(detail.ifBlank { "Backend error (HTTP $code). Please retry." }, code)
-    class InvalidResponse(detail: String) : BackendException(detail.ifBlank { "Unexpected response from backend." })
+sealed class BackendException(
+    message: String,
+    val httpCode: Int? = null,
+    val errorCode: String? = null,
+) : Exception(message) {
+    class NotAuthenticated :
+        BackendException("Please sign in with Google before using AI features.")
+
+    class TokenRetrievalFailed(detail: String) :
+        BackendException(detail.ifBlank { "Unable to verify your Firebase login token. Please sign in again." })
+
+    class SessionExpired(detail: String = "Your session expired. Please sign in again.", errorCode: String? = null) :
+        BackendException(detail.ifBlank { "Your session expired. Please sign in again." }, 401, errorCode)
+
+    class ProjectMismatch(detail: String, errorCode: String? = null) :
+        BackendException(detail.ifBlank { "Firebase project mismatch between app and backend." }, 401, errorCode)
+
+    class Forbidden(detail: String, errorCode: String? = null) :
+        BackendException(detail.ifBlank { "Access denied by backend." }, 403, errorCode)
+
+    class RateLimited(detail: String, errorCode: String? = null) :
+        BackendException(detail.ifBlank { "Rate limit reached. Please wait a moment and retry." }, 429, errorCode)
+
+    class Timeout :
+        BackendException("The backend took too long to respond (Render may be waking up). Please try again.")
+
+    class Network(detail: String) :
+        BackendException(detail.ifBlank { "Network error. Check your connection and try again." })
+
+    class Server(code: Int, detail: String, errorCode: String? = null) :
+        BackendException(detail.ifBlank { "Backend error (HTTP $code). Please retry." }, code, errorCode)
+
+    class InvalidResponse(detail: String) :
+        BackendException(detail.ifBlank { "Unexpected response from backend." })
 }

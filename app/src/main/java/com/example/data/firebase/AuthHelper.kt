@@ -81,6 +81,13 @@ fun attemptAutoSignIn(
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                val firebaseUser = FirebaseAuth.getInstance().currentUser
+                    ?: run {
+                        onUnauthenticated()
+                        return@launch
+                    }
+                // Warm up the Firebase ID token so backend calls have it ready immediately
+                firebaseUser.getIdToken(false).await()
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
@@ -122,6 +129,12 @@ fun onGoogleSignInClicked(
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                val firebaseUser = FirebaseAuth.getInstance().currentUser
+                    ?: throw IllegalStateException("Firebase sign-in completed without an active user.")
+                val idTokenResult = firebaseUser.getIdToken(false).await()
+                if (idTokenResult.token.isNullOrBlank()) {
+                    throw IllegalStateException("Firebase ID token unavailable after sign-in.")
+                }
                 onAuthSuccess()
             } else {
                 onAuthError("Unexpected credential type received.")

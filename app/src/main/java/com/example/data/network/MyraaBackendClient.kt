@@ -8,132 +8,178 @@ import com.example.data.model.BackendHealth
 import com.example.data.model.ChatApiMessage
 import com.example.data.model.ChatApiResult
 import com.example.data.model.ClaudeModelInfo
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
+import com.google.firebase.auth.FirebaseAuth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
+/**
+ * Ensures no request using the authenticated client ever leaves the device
+ * without a non-blank `Authorization: Bearer <token>` header.
+ * Never logs or exposes the token itself.
+ */
+class FirebaseAuthHeaderInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val authHeader = request.header("Authorization")
+        if (authHeader.isNullOrBlank() || !authHeader.startsWith("Bearer ") ||
+            authHeader.removePrefix("Bearer ").isBlank()
+        ) {
+            throw IOException("Missing Bearer Firebase ID token.")
+        }
+        return chain.proceed(request)
+    }
+}
+
 class MyraaBackendClient(
     private val baseUrl: String = BuildConfig.MYRAA_BACKEND_URL.trimEnd('/'),
+    private val tokenProvider: suspend (forceRefresh: Boolean) -> String = { forceRefresh ->
+        fetchFirebaseBearerToken(forceRefresh)
+    },
+    extraNetworkInterceptor: Interceptor? = null,
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val client = OkHttpClient.Builder()
+    private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .callTimeout(110, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .addInterceptor(FirebaseAuthHeaderInterceptor())
+        .addNetworkInterceptor(FirebaseAuthHeaderInterceptor())
+        .apply {
+            if (extraNetworkInterceptor != null) {
+                addInterceptor(extraNetworkInterceptor)
+            }
+        }
         .build()
 
-    private suspend fun getFirebaseIdToken(forceRefresh: Boolean): String {
-        val user = Firebase.auth.currentUser ?: throw BackendException.NotAuthenticated()
-        val tokenResult = try {
-            user.getIdToken(forceRefresh).await()
-        } catch (e: Exception) {
-            throw BackendException.SessionExpired()
-        }
-        return tokenResult.token?.takeIf { it.isNotBlank() }
-            ?: throw BackendException.SessionExpired()
-    }
+    /**
+     * Retrieves the actual Firebase Authentication ID token for the currently signed-in user.
+     * Never returns a Google OAuth access token, Google Sign-In ID token, UID, refresh token, or API key.
+     * Throws [BackendException.NotAuthenticated] if no user is signed in, or
+     * [BackendException.TokenRetrievalFailed] if Firebase fails to provide a token.
+     */
+    suspend fun getFirebaseBearerToken(forceRefresh: Boolean = false): String =
+        tokenProvider(forceRefresh)
 
-    suspend fun checkHealth(): Result<BackendHealth> = withContext(Dispatchers.IO) {
+    /**
+     * Executes every backend call with a freshly awaited Firebase ID token attached as
+     * `Authorization: Bearer <FIREBASE_ID_TOKEN>`.
+     * Retries once with `forceRefresh = true` if the backend returns HTTP 401.
+     */
+    private suspend fun <T> executeAuthenticated(
+        buildRequest: (token: String) -> Request,
+        parseSuccess: (statusCode: Int, body: String, latencyMs: Long) -> T,
+    ): Result<T> = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         try {
-            val request = Request.Builder()
-                .url("$baseUrl/api/health")
-                .get()
-                .header("Accept", "application/json")
-                .build()
-
-            client.newCall(request).execute().use { response ->
+            val token = getFirebaseBearerToken(forceRefresh = false)
+            val firstReq = buildRequest(token)
+            val firstAttempt = client.newCall(firstReq).execute().use { response ->
                 val latency = System.currentTimeMillis() - start
                 val bodyStr = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(mapHttpError(response.code, bodyStr))
-                }
-                val json = try { JSONObject(bodyStr) } catch (_: Exception) { null }
-                val statusText = json?.optString("status")?.takeIf { it.isNotBlank() }
-                    ?: if (response.isSuccessful) "online" else "unknown"
-                val model = json?.optString("model")?.takeIf { it.isNotBlank() }
-                    ?: json?.optString("defaultModel")?.takeIf { it.isNotBlank() }
-                    ?: json?.optString("configuredModel")?.takeIf { it.isNotBlank() }
-                val message = json?.optString("message").orEmpty()
-                    .ifBlank { json?.optString("service").orEmpty() }
-                Result.success(
-                    BackendHealth(
-                        healthy = true,
-                        statusText = statusText,
-                        latencyMs = latency,
-                        configuredModel = model,
-                        rawMessage = message.take(200),
-                    )
-                )
-            }
-        } catch (e: SocketTimeoutException) {
-            Result.failure(BackendException.Timeout())
-        } catch (e: IOException) {
-            Result.failure(BackendException.Network(e.localizedMessage ?: "Unable to reach backend."))
-        } catch (e: Exception) {
-            Result.failure(BackendException.InvalidResponse(e.localizedMessage ?: "Health check failed."))
-        }
-    }
-
-    suspend fun fetchModels(): Result<List<ClaudeModelInfo>> = withContext(Dispatchers.IO) {
-        try {
-            val token = try { getFirebaseIdToken(forceRefresh = false) } catch (_: Exception) { null }
-            val requestBuilder = Request.Builder()
-                .url("$baseUrl/api/models")
-                .get()
-                .header("Accept", "application/json")
-            if (token != null) {
-                requestBuilder.header("Authorization", "Bearer $token")
-            }
-
-            client.newCall(requestBuilder.build()).execute().use { response ->
-                val bodyStr = response.body?.string().orEmpty()
-                if (response.code == 401 && token != null) {
-                    // Retry once with refreshed ID token
-                    val freshToken = getFirebaseIdToken(forceRefresh = true)
-                    val retryReq = Request.Builder()
-                        .url("$baseUrl/api/models")
-                        .get()
-                        .header("Accept", "application/json")
-                        .header("Authorization", "Bearer $freshToken")
-                        .build()
-                    client.newCall(retryReq).execute().use { retryRes ->
-                        val retryBody = retryRes.body?.string().orEmpty()
-                        if (!retryRes.isSuccessful) {
-                            return@withContext Result.failure(mapHttpError(retryRes.code, retryBody))
-                        }
-                        return@withContext Result.success(parseModels(retryBody))
+                if (response.code == 401) {
+                    val mapped = mapHttpError(response.code, bodyStr)
+                    if (mapped is BackendException.ProjectMismatch) {
+                        return@withContext Result.failure(mapped)
                     }
-                }
-                if (!response.isSuccessful) {
+                    null to mapped
+                } else if (!response.isSuccessful) {
                     return@withContext Result.failure(mapHttpError(response.code, bodyStr))
+                } else {
+                    parseSuccess(response.code, bodyStr, latency) to null
                 }
-                Result.success(parseModels(bodyStr))
             }
+
+            if (firstAttempt.first != null) {
+                return@withContext Result.success(firstAttempt.first!!)
+            }
+
+            // HTTP 401: force-refresh Firebase ID token once and retry with the new token
+            val refreshedToken = getFirebaseBearerToken(forceRefresh = true)
+            val retryReq = buildRequest(refreshedToken)
+            client.newCall(retryReq).execute().use { retryResponse ->
+                val latency = System.currentTimeMillis() - start
+                val retryBody = retryResponse.body?.string().orEmpty()
+                if (!retryResponse.isSuccessful) {
+                    return@withContext Result.failure(mapHttpError(retryResponse.code, retryBody))
+                }
+                Result.success(parseSuccess(retryResponse.code, retryBody, latency))
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: BackendException) {
             Result.failure(e)
         } catch (e: SocketTimeoutException) {
             Result.failure(BackendException.Timeout())
         } catch (e: IOException) {
-            Result.failure(BackendException.Network(e.localizedMessage ?: "Unable to fetch models."))
+            val msg = e.message.orEmpty()
+            if (msg.contains("Missing Bearer Firebase ID token", ignoreCase = true)) {
+                Result.failure(BackendException.NotAuthenticated())
+            } else {
+                Result.failure(BackendException.Network(e.localizedMessage ?: "Connection failed."))
+            }
         } catch (e: Exception) {
-            Result.failure(BackendException.InvalidResponse(e.localizedMessage ?: "Failed to parse models."))
+            Result.failure(BackendException.InvalidResponse(e.localizedMessage ?: "Request failed."))
         }
     }
+
+    private fun authenticatedRequestBuilder(url: String, token: String): Request.Builder {
+        require(token.isNotBlank()) { "Firebase ID token unavailable." }
+        return Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer $token")
+    }
+
+    suspend fun checkHealth(): Result<BackendHealth> = executeAuthenticated(
+        buildRequest = { token ->
+            authenticatedRequestBuilder("$baseUrl/api/health", token)
+                .get()
+                .build()
+        },
+        parseSuccess = { _, bodyStr, latency ->
+            val json = try { JSONObject(bodyStr) } catch (_: Exception) { null }
+            val statusText = json?.optString("status")?.takeIf { it.isNotBlank() } ?: "online"
+            val model = json?.optString("model")?.takeIf { it.isNotBlank() }
+                ?: json?.optString("defaultModel")?.takeIf { it.isNotBlank() }
+                ?: json?.optString("configuredModel")?.takeIf { it.isNotBlank() }
+            val message = json?.optString("message").orEmpty()
+                .ifBlank { json?.optString("service").orEmpty() }
+            BackendHealth(
+                healthy = true,
+                statusText = statusText,
+                latencyMs = latency,
+                configuredModel = model,
+                rawMessage = message.take(200),
+            )
+        },
+    )
+
+    suspend fun fetchModels(): Result<List<ClaudeModelInfo>> = executeAuthenticated(
+        buildRequest = { token ->
+            authenticatedRequestBuilder("$baseUrl/api/models", token)
+                .get()
+                .build()
+        },
+        parseSuccess = { _, bodyStr, _ ->
+            parseModels(bodyStr)
+        },
+    )
 
     suspend fun sendChat(
         messages: List<ChatApiMessage>,
@@ -141,55 +187,10 @@ class MyraaBackendClient(
         model: String?,
         language: AppLanguage,
         maxTokens: Int = 4096,
-    ): Result<ChatApiResult> = withContext(Dispatchers.IO) {
-        val start = System.currentTimeMillis()
-        try {
-            if (messages.isEmpty()) {
-                return@withContext Result.failure(BackendException.InvalidResponse("Message cannot be empty."))
-            }
-            val token = getFirebaseIdToken(forceRefresh = false)
-            val result = executeChatCall(
-                token = token,
-                messages = messages,
-                systemPrompt = systemPrompt,
-                model = model,
-                language = language,
-                maxTokens = maxTokens,
-                startTime = start,
-            )
-            if (result.exceptionOrNull() is BackendException.SessionExpired) {
-                val refreshedToken = getFirebaseIdToken(forceRefresh = true)
-                return@withContext executeChatCall(
-                    token = refreshedToken,
-                    messages = messages,
-                    systemPrompt = systemPrompt,
-                    model = model,
-                    language = language,
-                    maxTokens = maxTokens,
-                    startTime = start,
-                )
-            }
-            result
-        } catch (e: BackendException) {
-            Result.failure(e)
-        } catch (e: SocketTimeoutException) {
-            Result.failure(BackendException.Timeout())
-        } catch (e: IOException) {
-            Result.failure(BackendException.Network(e.localizedMessage ?: "Connection failed."))
-        } catch (e: Exception) {
-            Result.failure(BackendException.InvalidResponse(e.localizedMessage ?: "Chat request failed."))
-        }
-    }
-
-    private fun executeChatCall(
-        token: String,
-        messages: List<ChatApiMessage>,
-        systemPrompt: String?,
-        model: String?,
-        language: AppLanguage,
-        maxTokens: Int,
-        startTime: Long,
     ): Result<ChatApiResult> {
+        if (messages.isEmpty()) {
+            return Result.failure(BackendException.InvalidResponse("Message cannot be empty."))
+        }
         val msgArray = JSONArray().apply {
             messages.forEach { m ->
                 put(
@@ -202,7 +203,6 @@ class MyraaBackendClient(
         }
         val bodyJson = JSONObject().apply {
             put("messages", msgArray)
-            // Provide latest prompt as `message` too for maximum compatibility with Express backends
             put("message", messages.last().content)
             if (!systemPrompt.isNullOrBlank()) {
                 put("system", systemPrompt)
@@ -213,32 +213,19 @@ class MyraaBackendClient(
             put("language", language.code)
             put("max_tokens", maxTokens.coerceIn(256, 8192))
         }
+        val payloadString = bodyJson.toString()
 
-        val request = Request.Builder()
-            .url("$baseUrl/api/chat")
-            .post(bodyJson.toString().toRequestBody(jsonMediaType))
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .header("Authorization", "Bearer $token")
-            .build()
-
-        client.newCall(request).execute().use { response ->
-            val latency = System.currentTimeMillis() - startTime
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                return Result.failure(mapHttpError(response.code, bodyStr))
-            }
-            return try {
-                val parsed = parseChatResponse(bodyStr, model.orEmpty(), latency)
-                Result.success(parsed)
-            } catch (e: Exception) {
-                Result.failure(
-                    BackendException.InvalidResponse(
-                        e.localizedMessage ?: "Could not parse Claude response."
-                    )
-                )
-            }
-        }
+        return executeAuthenticated(
+            buildRequest = { token ->
+                authenticatedRequestBuilder("$baseUrl/api/chat", token)
+                    .header("Content-Type", "application/json")
+                    .post(payloadString.toRequestBody(jsonMediaType))
+                    .build()
+            },
+            parseSuccess = { _, bodyStr, latency ->
+                parseChatResponse(bodyStr, model.orEmpty(), latency)
+            },
+        )
     }
 
     private fun parseModels(raw: String): List<ClaudeModelInfo> {
@@ -287,7 +274,7 @@ class MyraaBackendClient(
                             ClaudeModelInfo(
                                 id = item,
                                 label = formatModelLabel(item),
-                                isDefault = item == defaultId || i == 0 && defaultId == null,
+                                isDefault = item == defaultId || (i == 0 && defaultId == null),
                             )
                         )
                     }
@@ -377,30 +364,22 @@ class MyraaBackendClient(
     }
 
     private fun mapHttpError(code: Int, body: String): BackendException {
-        val cleanMsg = extractSafeErrorMessage(body)
+        val (cleanMsg, errorCode) = extractSafeErrorDetails(body)
         return when (code) {
-            401 -> BackendException.SessionExpired()
-            403 -> BackendException.Forbidden(cleanMsg)
-            429 -> BackendException.RateLimited(cleanMsg)
-            else -> BackendException.Server(code, cleanMsg)
-        }
-    }
-
-    private fun extractSafeErrorMessage(body: String): String {
-        return try {
-            val json = JSONObject(body)
-            val err = json.optString("error").ifBlank { json.optString("message") }
-            // Never leak stack traces, keys, or bearer tokens
-            if (err.contains("sk-ant-", ignoreCase = true) ||
-                err.contains("Bearer ", ignoreCase = true) ||
-                err.contains("ANTHROPIC_API_KEY", ignoreCase = true)
-            ) {
-                "Backend reported a configuration error."
+            401 -> if (cleanMsg.contains("does not match project", ignoreCase = true)) {
+                BackendException.ProjectMismatch(
+                    detail = cleanMsg,
+                    errorCode = errorCode,
+                )
             } else {
-                err.take(220)
+                BackendException.SessionExpired(
+                    detail = cleanMsg.ifBlank { "Your session expired. Please sign in again." },
+                    errorCode = errorCode,
+                )
             }
-        } catch (_: Exception) {
-            ""
+            403 -> BackendException.Forbidden(cleanMsg, errorCode)
+            429 -> BackendException.RateLimited(cleanMsg, errorCode)
+            else -> BackendException.Server(code, cleanMsg, errorCode)
         }
     }
 
@@ -408,4 +387,46 @@ class MyraaBackendClient(
         id.split("-").joinToString(" ") { part ->
             if (part.all { it.isDigit() }) part else part.replaceFirstChar { it.uppercase() }
         }
+
+    companion object {
+        private val leakedBearerTokenRegex = Regex("Bearer\\s+[A-Za-z0-9._\\-]{16,}", RegexOption.IGNORE_CASE)
+
+        /**
+         * Safely retrieves the signed-in Firebase user's ID token using coroutines.
+         * Never returns a Google OAuth token, Google Sign-In token, UID, refresh token, or API key.
+         */
+        suspend fun fetchFirebaseBearerToken(forceRefresh: Boolean = false): String {
+            val user = FirebaseAuth.getInstance().currentUser
+                ?: throw BackendException.NotAuthenticated()
+            val result = try {
+                user.getIdToken(forceRefresh).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw BackendException.TokenRetrievalFailed(
+                    e.localizedMessage ?: "Failed to retrieve Firebase ID token."
+                )
+            }
+            return result.token?.takeIf { it.isNotBlank() }
+                ?: throw BackendException.TokenRetrievalFailed("Firebase ID token unavailable.")
+        }
+
+        internal fun extractSafeErrorDetails(body: String): Pair<String, String?> {
+            return try {
+                val json = JSONObject(body)
+                val err = json.optString("error").ifBlank { json.optString("message") }
+                val errorCode = json.optString("errorCode").takeIf { it.isNotBlank() }
+                val safeMsg = when {
+                    err.contains("sk-ant-", ignoreCase = true) ||
+                        err.contains("ANTHROPIC_API_KEY", ignoreCase = true) ||
+                        leakedBearerTokenRegex.containsMatchIn(err) ->
+                        "Backend reported a configuration error."
+                    else -> err.take(220)
+                }
+                safeMsg to errorCode
+            } catch (_: Exception) {
+                "" to null
+            }
+        }
+    }
 }
